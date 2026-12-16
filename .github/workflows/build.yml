@@ -1,0 +1,415 @@
+# CZL TMS 桌面端: 构建安装包并发布 Release。
+#
+# 本仓库是公开的发布仓库, 这里的日志、产物都对外可见, 所以:
+#   - 只响应受控触发 (源码仓库转发的 repository_dispatch, 或维护者手动 workflow_dispatch); 不响应 PR 与 push;
+#   - 源码按传入的 commit SHA 检出到子目录 src/, 用只读凭据, 不保留凭据;
+#   - 构建与测试的输出不直接打到日志, 失败时只给出错位置;
+#   - 只上传最终安装包, 只缓存第三方依赖的下载。
+name: Build
+
+on:
+  repository_dispatch:
+    types: [release]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要补发 / 重跑的标签 (如 v2026.12.1)"
+        required: true
+      sha:
+        description: "源码 commit (40 位); 不填按标签解析"
+        required: false
+        default: ""
+      dry_run:
+        description: "试运行: 只构建不发布"
+        type: boolean
+        default: false
+      prerelease:
+        description: "发布为预发布"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.client_payload.tag || inputs.tag || github.event.client_payload.sha || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: woodchen-ink/czl-tms
+  # CZL Connect 发布源的下载标识 (更新清单里的下载地址用它)
+  DOWNLOAD_SLUG: czl-tms
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      sha: ${{ steps.plan.outputs.sha }}
+      dry_run: ${{ steps.plan.outputs.dry_run }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+    env:
+      # 外部输入一律经环境变量进脚本, 不直接拼进命令
+      P_TAG: ${{ github.event.client_payload.tag || inputs.tag }}
+      P_SHA: ${{ github.event.client_payload.sha || inputs.sha }}
+      P_DRY_RUN: ${{ github.event_name == 'repository_dispatch' && github.event.client_payload.dry_run || inputs.dry_run }}
+      P_PRERELEASE: ${{ github.event_name == 'repository_dispatch' && github.event.client_payload.prerelease || inputs.prerelease }}
+      P_NOTES: ${{ github.event.client_payload.notes }}
+      GH_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
+    steps:
+      - name: Resolve what to build
+        id: plan
+        run: |
+          set -euo pipefail
+          tag="${P_TAG}"; sha="${P_SHA}"
+          dry_run=false; [ "${P_DRY_RUN}" = "true" ] && dry_run=true
+          prerelease=false; [ "${P_PRERELEASE}" = "true" ] && prerelease=true
+          if [ -n "${tag}" ] && ! printf '%s' "${tag}" | grep -Eq '^v[0-9]{4}\.[0-9]{1,2}\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
+            echo "::error::标签名要形如 v2026.12.1"; exit 1
+          fi
+          if [ -z "${tag}" ] && [ "${dry_run}" != "true" ]; then
+            echo "::error::正式发布必须有标签名"; exit 1
+          fi
+          if [ -z "${GH_TOKEN}" ]; then
+            echo "::error::没有配置 secret SOURCE_REPO_READ_TOKEN"; exit 1
+          fi
+          # 手动补发时没给 SHA: 按标签到源码仓库解析
+          if [ -z "${sha}" ]; then
+            sha="$(gh api "repos/${SOURCE_REPO}/commits/${tag}" --jq .sha)"
+          fi
+          if ! printf '%s' "${sha}" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::commit SHA 不合法"; exit 1
+          fi
+          case "${tag}" in *-*) prerelease=true ;; esac
+          {
+            echo "tag=${tag}"
+            echo "sha=${sha}"
+            echo "dry_run=${dry_run}"
+            echo "prerelease=${prerelease}"
+          } >> "${GITHUB_OUTPUT}"
+          printf '%s' "${P_NOTES}" > notes.md
+          echo "tag=${tag:-<试运行>} sha=${sha} dry_run=${dry_run} prerelease=${prerelease}" >> "${GITHUB_STEP_SUMMARY}"
+      - name: Keep the release notes for the publish job
+        uses: actions/upload-artifact@v4
+        with:
+          name: notes
+          path: notes.md
+          retention-days: 3
+
+  build:
+    name: Build (${{ matrix.name }})
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            arch: x64
+          - name: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            arch: aarch64
+          - name: macos-x64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            arch: x64
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      SHA: ${{ needs.plan.outputs.sha }}
+      DRY_RUN: ${{ needs.plan.outputs.dry_run }}
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Checkout this repository (scripts only)
+        uses: actions/checkout@v4
+        with:
+          path: release
+          persist-credentials: false
+
+      # 私有源码: 只读凭据, 钉死到传入的 commit, 检出到独立子目录, 不把凭据留在 .git 里
+      - name: Checkout source at the pinned commit
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.plan.outputs.sha }}
+          token: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
+          path: src
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify the checked out commit
+        run: |
+          set -euo pipefail
+          test "$(git -C src rev-parse HEAD)" = "${SHA}"
+
+      - name: Helpers
+        run: |
+          # 安静地跑一条命令: 输出进文件不进日志 (公开仓库的日志不能带出源码),
+          # 失败时只列出错位置 (文件:行 与错误码), 不给源码片段
+          cat > "${RUNNER_TEMP}/quiet.sh" <<'SH'
+          quiet() {
+            local label="$1"; shift
+            local log="${RUNNER_TEMP}/quiet-$$.log"
+            echo "::group::${label}"
+            if "$@" > "${log}" 2>&1; then
+              echo "ok"; echo "::endgroup::"; return 0
+            fi
+            echo "::endgroup::"
+            echo "::error::${label} failed"
+            grep -aoE '(error(\[E[0-9]+\]| TS[0-9]+)?:|-->|FAILED|FAIL |panicked at|failed to)[^`]{0,160}' "${log}" \
+              | grep -aE -- '-->|error|FAIL|panicked|failed' | head -n 60 || true
+            return 1
+          }
+          SH
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            src/web/package-lock.json
+            src/desktop/package-lock.json
+
+      # 工具链版本以源码里的 rust-toolchain.toml 为准
+      - name: Setup Rust
+        working-directory: src/desktop/src-tauri
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain >/dev/null 2>&1 || rustup toolchain install
+          rustup target add "${{ matrix.target }}"
+
+      # 只缓存第三方依赖的下载; 不缓存 target/ (里面是自有源码的编译结果)
+      - name: Cache cargo downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ matrix.target }}-${{ hashFiles('src/desktop/src-tauri/Cargo.lock') }}
+          restore-keys: cargo-${{ matrix.target }}-
+
+      - name: Check the version
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./src/desktop/package.json').version")"
+          echo "VERSION=${version}" >> "${GITHUB_ENV}"
+          if [ -n "${TAG}" ] && [ "v${version}" != "${TAG}" ]; then
+            echo "::error::标签 ${TAG} 与 desktop/package.json 的版本 ${version} 不一致 (先改版本号再打标签)"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          source "${RUNNER_TEMP}/quiet.sh"
+          quiet "npm ci (web)" npm --prefix src/web ci
+          quiet "npm ci (desktop)" npm --prefix src/desktop ci
+
+      # 测试不过不发版; 只在一个平台上跑网页端的检查
+      - name: Check and test the web app
+        if: matrix.name == 'windows-x64'
+        run: |
+          set -euo pipefail
+          source "${RUNNER_TEMP}/quiet.sh"
+          quiet "web typecheck" npm --prefix src/web run typecheck
+          quiet "web test" npm --prefix src/web test
+
+      # 版本号同步、(Windows) 下载打印组件、构建 web/ 并把后台界面拷进桌面端资源目录
+      - name: Prepare the desktop bundle inputs
+        run: |
+          set -euo pipefail
+          source "${RUNNER_TEMP}/quiet.sh"
+          cd src/desktop
+          quiet "sync version" node scripts/sync-version.mjs
+          quiet "fetch print tool" node scripts/fetch-sumatra.mjs
+          quiet "build web into the desktop bundle" node scripts/prepare-web.mjs --build
+          quiet "desktop typecheck" npm run typecheck
+          quiet "build desktop pages" npm run build
+
+      - name: Test the desktop crate
+        if: matrix.target != 'x86_64-apple-darwin'
+        working-directory: src/desktop/src-tauri
+        run: |
+          set -euo pipefail
+          source "${RUNNER_TEMP}/quiet.sh"
+          quiet "cargo fmt --check" cargo fmt --check
+          quiet "cargo test" cargo test --locked --message-format short
+
+      # 更新包签名 (Tauri updater): 私钥只在 secret 里, 公钥是仓库变量。正式发布缺任何一项就中止 ——
+      # 没签名的版本装上后再也收不到自动更新。
+      - name: Configure update signing
+        env:
+          SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
+        run: |
+          set -euo pipefail
+          if [ -n "${SIGNING_KEY}" ] && [ -n "${UPDATER_PUBKEY}" ]; then
+            UPDATER_PUBKEY="${UPDATER_PUBKEY}" node -e '
+              const fs = require("node:fs")
+              fs.writeFileSync(process.argv[1], JSON.stringify({
+                bundle: { createUpdaterArtifacts: true },
+                plugins: { updater: { pubkey: process.env.UPDATER_PUBKEY.trim() } },
+              }))' "${RUNNER_TEMP}/release.conf.json"
+            echo "TAURI_EXTRA_CONFIG=${RUNNER_TEMP}/release.conf.json" >> "${GITHUB_ENV}"
+          elif [ "${DRY_RUN}" = "true" ]; then
+            echo "::warning::没有配置更新签名 (TAURI_SIGNING_PRIVATE_KEY / TAURI_UPDATER_PUBKEY): 试运行继续, 产物不能自动更新"
+          else
+            echo "::error::正式发布必须配置更新签名: secret TAURI_SIGNING_PRIVATE_KEY 与仓库变量 TAURI_UPDATER_PUBKEY"
+            exit 1
+          fi
+
+      # macOS 签名与公证 (可选): 证书与 API Key 都配了才做, 否则出临时签名 (ad-hoc) 的包并给出警告
+      - name: Configure macOS signing
+        if: runner.os == 'macOS'
+        env:
+          CERT_P12: ${{ secrets.CZL_MACOS_CERT_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.CZL_MACOS_CERT_PASSWORD }}
+          API_KEY_P8: ${{ secrets.CZL_APPLE_API_KEY_P8_BASE64 }}
+          API_KEY_ID: ${{ secrets.CZL_APPLE_API_KEY_ID }}
+          API_ISSUER_ID: ${{ secrets.CZL_APPLE_API_ISSUER_ID }}
+          TEAM_ID: ${{ secrets.CZL_APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [ -n "${CERT_P12}" ] && [ -n "${CERT_PASSWORD}" ] && [ -n "${API_KEY_P8}" ] \
+             && [ -n "${API_KEY_ID}" ] && [ -n "${API_ISSUER_ID}" ] && [ -n "${TEAM_ID}" ]; then
+            key_path="${RUNNER_TEMP}/AuthKey_${API_KEY_ID}.p8"
+            printf '%s' "${API_KEY_P8}" | base64 --decode > "${key_path}"
+            chmod 600 "${key_path}"
+            {
+              # Tauri 打包时自己把证书导入临时钥匙串、签名 (hardened runtime)、公证并钉票据
+              echo "APPLE_CERTIFICATE=${CERT_P12}"
+              echo "APPLE_CERTIFICATE_PASSWORD=${CERT_PASSWORD}"
+              echo "APPLE_SIGNING_IDENTITY=Developer ID Application"
+              echo "APPLE_API_KEY=${API_KEY_ID}"
+              echo "APPLE_API_ISSUER=${API_ISSUER_ID}"
+              echo "APPLE_API_KEY_PATH=${key_path}"
+              echo "MACOS_SIGNED=true"
+            } >> "${GITHUB_ENV}"
+          else
+            echo "::warning::没有配置 macOS 签名与公证的 secrets: 产物是临时签名的, 用户首次打开要在访达里右键 → 打开"
+            {
+              echo "APPLE_SIGNING_IDENTITY=-"
+              echo "MACOS_SIGNED=false"
+            } >> "${GITHUB_ENV}"
+          fi
+
+      - name: Build the installers
+        working-directory: src/desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # 产物里不留构建机路径
+          RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=. --remap-path-prefix=${{ runner.temp }}=.
+        run: |
+          set -euo pipefail
+          source "${RUNNER_TEMP}/quiet.sh"
+          args=(build --target "${{ matrix.target }}")
+          if [ -n "${TAURI_EXTRA_CONFIG:-}" ]; then args+=(--config "${TAURI_EXTRA_CONFIG}"); fi
+          # 界面与本地页面在上一步已构建; 这里只编译与打包
+          args+=(--config '{"build":{"beforeBuildCommand":""}}')
+          quiet "tauri build" npx tauri "${args[@]}" -- --locked --message-format short
+
+      # DMG 本身也公证并钉票据 (里面的 .app 已由 Tauri 公证), 再核对一遍
+      - name: Notarize and verify the DMG
+        if: runner.os == 'macOS' && env.MACOS_SIGNED == 'true'
+        working-directory: src/desktop/src-tauri/target/${{ matrix.target }}/release/bundle
+        run: |
+          set -euo pipefail
+          dmg="$(ls dmg/*.dmg | head -n 1)"
+          app="$(ls -d macos/*.app | head -n 1)"
+          if ! xcrun notarytool submit "${dmg}" --key "${APPLE_API_KEY_PATH}" --key-id "${APPLE_API_KEY}" \
+                 --issuer "${APPLE_API_ISSUER}" --wait --timeout 2h > "${RUNNER_TEMP}/notary.log" 2>&1; then
+            grep -aE 'status:|id:' "${RUNNER_TEMP}/notary.log" || true
+            echo "::error::DMG 公证没有通过"; exit 1
+          fi
+          xcrun stapler staple "${dmg}" > /dev/null
+          codesign --verify --strict "${app}"
+          xcrun stapler validate "${app}" > /dev/null
+          xcrun stapler validate "${dmg}" > /dev/null
+          spctl -a -vvv -t install "${dmg}" > /dev/null 2>&1
+          spctl -a -vvv -t exec "${app}" > /dev/null 2>&1
+          echo "signed, notarized and stapled"
+
+      - name: Remove signing material
+        if: always() && runner.os == 'macOS'
+        run: rm -f "${RUNNER_TEMP}"/AuthKey_*.p8
+
+      - name: Collect the installers
+        run: |
+          set -euo pipefail
+          node release/.github/scripts/collect.mjs \
+            "src/desktop/src-tauri/target/${{ matrix.target }}/release/bundle" "${VERSION}" "${{ matrix.arch }}" dist
+
+      # 只上传最终产物 (安装包、更新包与签名); 不上传源码、中间目录与日志
+      - name: Upload the installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    name: Publish
+    needs: [plan, build]
+    if: needs.plan.outputs.dry_run != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout this repository (scripts only)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download the installers
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: dist-*
+          merge-multiple: true
+
+      - name: Download the release notes
+        uses: actions/download-artifact@v4
+        with:
+          name: notes
+          path: notes
+
+      - name: Write the update manifest
+        run: |
+          set -euo pipefail
+          if [ ! -s notes/notes.md ]; then
+            echo "修复问题与改进体验。" > notes/notes.md
+          fi
+          node .github/scripts/manifest.mjs dist "${TAG}" notes/notes.md "${DOWNLOAD_SLUG}"
+          ls -1 dist
+
+      # 同名 Release 已存在 (重跑 / 补发) 时覆盖上传产物, 不新建重复的 Release
+      - name: Create or update the release
+        run: |
+          set -euo pipefail
+          flags=()
+          if [ "${PRERELEASE}" = "true" ]; then flags+=(--prerelease); fi
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" > /dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber --repo "${GITHUB_REPOSITORY}"
+          else
+            gh release create "${TAG}" dist/* --repo "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" \
+              --title "${TAG}" --notes-file notes/notes.md "${flags[@]}"
+          fi
+          echo "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}" >> "${GITHUB_STEP_SUMMARY}"

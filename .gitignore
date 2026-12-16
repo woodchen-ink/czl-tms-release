@@ -1,0 +1,4 @@
+# 本仓库只放发版 workflow 与说明, 不放源码与构建产物
+/src/
+/dist/
+node_modules/
