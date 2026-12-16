@@ -99,26 +99,28 @@ jobs:
           retention-days: 3
 
   build:
-    name: Build (${{ matrix.name }})
+    name: Build (${{ matrix.label }})
     needs: plan
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: true
       matrix:
         include:
           - name: windows-x64
+            label: windows-x64
             os: windows-latest
             target: x86_64-pc-windows-msvc
             arch: x64
+            timeout: 90
+          # macOS 只排一台机器 (Apple 芯片托管机常排不到): 同一个 job 里先构建 arm64, 再构建 x64,
+          # 两个架构各自上传为 dist-macos-arm64 / dist-macos-x64
           - name: macos-arm64
+            label: macos (arm64 + x64)
             os: macos-latest
             target: aarch64-apple-darwin
             arch: aarch64
-          - name: macos-x64
-            os: macos-latest
-            target: x86_64-apple-darwin
-            arch: x64
+            timeout: 180
     defaults:
       run:
         shell: bash
@@ -187,6 +189,7 @@ jobs:
           set -euo pipefail
           rustup show active-toolchain >/dev/null 2>&1 || rustup toolchain install
           rustup target add "${{ matrix.target }}"
+          if [ "${RUNNER_OS}" = "macOS" ]; then rustup target add x86_64-apple-darwin; fi
 
       # 只缓存第三方依赖的下载; 不缓存 target/ (里面是自有源码的编译结果)
       - name: Cache cargo downloads
@@ -196,8 +199,8 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-          key: cargo-${{ matrix.target }}-${{ hashFiles('src/desktop/src-tauri/Cargo.lock') }}
-          restore-keys: cargo-${{ matrix.target }}-
+          key: cargo-${{ matrix.name }}-${{ hashFiles('src/desktop/src-tauri/Cargo.lock') }}
+          restore-keys: cargo-${{ matrix.name }}-
 
       - name: Check the version
         run: |
@@ -238,7 +241,6 @@ jobs:
           quiet "build desktop pages" npm run build
 
       - name: Test the desktop crate
-        if: matrix.target != 'x86_64-apple-darwin'
         working-directory: src/desktop/src-tauri
         run: |
           set -euo pipefail
@@ -341,10 +343,6 @@ jobs:
           spctl -a -vvv -t exec "${app}" > /dev/null 2>&1
           echo "signed, notarized and stapled"
 
-      - name: Remove signing material
-        if: always() && runner.os == 'macOS'
-        run: rm -f "${RUNNER_TEMP}"/AuthKey_*.p8
-
       - name: Collect the installers
         run: |
           set -euo pipefail
@@ -359,6 +357,62 @@ jobs:
           path: dist/*
           if-no-files-found: error
           retention-days: 3
+
+      # ---- 同一台 macOS 机器上继续构建 x64 (步骤与上面 arm64 的一致) ----
+      - name: Build the installers (x64)
+        if: runner.os == 'macOS'
+        working-directory: src/desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=. --remap-path-prefix=${{ runner.temp }}=.
+        run: |
+          set -euo pipefail
+          source "${RUNNER_TEMP}/quiet.sh"
+          args=(build --target x86_64-apple-darwin)
+          if [ -n "${TAURI_EXTRA_CONFIG:-}" ]; then args+=(--config "${TAURI_EXTRA_CONFIG}"); fi
+          args+=(--config '{"build":{"beforeBuildCommand":""}}')
+          quiet "tauri build (x64)" npx tauri "${args[@]}" -- --locked --message-format short
+
+      - name: Notarize and verify the DMG (x64)
+        if: runner.os == 'macOS' && env.MACOS_SIGNED == 'true'
+        working-directory: src/desktop/src-tauri/target/x86_64-apple-darwin/release/bundle
+        run: |
+          set -euo pipefail
+          dmg="$(ls dmg/*.dmg | head -n 1)"
+          app="$(ls -d macos/*.app | head -n 1)"
+          if ! xcrun notarytool submit "${dmg}" --key "${APPLE_API_KEY_PATH}" --key-id "${APPLE_API_KEY}" \
+                 --issuer "${APPLE_API_ISSUER}" --wait --timeout 2h > "${RUNNER_TEMP}/notary-x64.log" 2>&1; then
+            grep -aE 'status:|id:' "${RUNNER_TEMP}/notary-x64.log" || true
+            echo "::error::DMG 公证没有通过 (x64)"; exit 1
+          fi
+          xcrun stapler staple "${dmg}" > /dev/null
+          codesign --verify --strict "${app}"
+          xcrun stapler validate "${app}" > /dev/null
+          xcrun stapler validate "${dmg}" > /dev/null
+          spctl -a -vvv -t install "${dmg}" > /dev/null 2>&1
+          spctl -a -vvv -t exec "${app}" > /dev/null 2>&1
+          echo "signed, notarized and stapled"
+
+      - name: Collect the installers (x64)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          node release/.github/scripts/collect.mjs \
+            "src/desktop/src-tauri/target/x86_64-apple-darwin/release/bundle" "${VERSION}" x64 dist-x64
+
+      - name: Upload the installers (x64)
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos-x64
+          path: dist-x64/*
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Remove signing material
+        if: always() && runner.os == 'macOS'
+        run: rm -f "${RUNNER_TEMP}"/AuthKey_*.p8
 
   publish:
     name: Publish
