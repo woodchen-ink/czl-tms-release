@@ -1,0 +1,54 @@
+# CZL TMS 桌面端: macOS (arm64 + x64) 的构建与发布入口。实际步骤在 platform.yml (两个平台共用), 这里只接触发并传参。
+# 与另一个平台的入口互不等待: 谁先构建好谁先发布, 另一个随后把自己的安装包补进同一个 Release。
+#
+# 只响应受控触发: 源码仓库转发的 repository_dispatch, 或维护者手动 workflow_dispatch (补发 / 重跑 / 试运行)。
+name: macOS
+
+# 过渡期: 新流程先只开手动触发做验证; 验证通过后在这里加上 repository_dispatch (types: [release]),
+# 同时停用旧的 build.yml, 两者不能同时接转发 (会各发布一遍)。
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要补发 / 重跑的标签 (如 v2026.12.1)"
+        required: true
+      sha:
+        description: "源码 commit (40 位); 不填按标签解析"
+        required: false
+        default: ""
+      dry_run:
+        description: "试运行: 只构建不发布"
+        type: boolean
+        default: false
+      prerelease:
+        description: "发布为预发布"
+        type: boolean
+        default: false
+      channel:
+        description: "通道: auto 按版本号 (带后缀的是测试版); beta 只用于试运行, 把不带后缀的版本号当作测试版构建"
+        type: choice
+        options: [auto, stable, beta]
+        default: auto
+
+permissions:
+  contents: read
+
+# 同一个标签在这个平台上不并发; 另一个平台有自己的分组
+concurrency:
+  group: macos-${{ github.event.client_payload.tag || inputs.tag || github.event.client_payload.sha || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  macos:
+    uses: ./.github/workflows/platform.yml
+    permissions:
+      contents: write
+    secrets: inherit
+    with:
+      platform: macos
+      tag: ${{ github.event.client_payload.tag || inputs.tag }}
+      sha: ${{ github.event.client_payload.sha || inputs.sha }}
+      dry_run: ${{ format('{0}', github.event_name == 'repository_dispatch' && github.event.client_payload.dry_run || inputs.dry_run) }}
+      prerelease: ${{ format('{0}', github.event_name == 'repository_dispatch' && github.event.client_payload.prerelease || inputs.prerelease) }}
+      channel: ${{ github.event.client_payload.channel || inputs.channel || 'auto' }}
+      notes: ${{ github.event.client_payload.notes }}
