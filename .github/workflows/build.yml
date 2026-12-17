@@ -359,6 +359,10 @@ jobs:
           source "${RUNNER_TEMP}/quiet.sh"
           args=(build --target "${{ matrix.target }}")
           if [ -n "${TAURI_EXTRA_CONFIG:-}" ]; then args+=(--config "${TAURI_EXTRA_CONFIG}"); fi
+          # 测试版另有一份配置 (测试版的图标等) 时叠加上去; 源码里没有这个文件就与正式版用同一套
+          if [ "${CHANNEL}" = "beta" ] && [ -f src-tauri/tauri.beta.conf.json ]; then
+            args+=(--config src-tauri/tauri.beta.conf.json)
+          fi
           # 界面与本地页面在上一步已构建; 这里只编译与打包
           args+=(--config '{"build":{"beforeBuildCommand":""}}')
           quiet "tauri build" npx tauri "${args[@]}" -- --locked --message-format short
@@ -412,6 +416,10 @@ jobs:
           source "${RUNNER_TEMP}/quiet.sh"
           args=(build --target x86_64-apple-darwin)
           if [ -n "${TAURI_EXTRA_CONFIG:-}" ]; then args+=(--config "${TAURI_EXTRA_CONFIG}"); fi
+          # 测试版另有一份配置 (测试版的图标等) 时叠加上去; 源码里没有这个文件就与正式版用同一套
+          if [ "${CHANNEL}" = "beta" ] && [ -f src-tauri/tauri.beta.conf.json ]; then
+            args+=(--config src-tauri/tauri.beta.conf.json)
+          fi
           args+=(--config '{"build":{"beforeBuildCommand":""}}')
           quiet "tauri build (x64)" npx tauri "${args[@]}" -- --locked --message-format short
 
