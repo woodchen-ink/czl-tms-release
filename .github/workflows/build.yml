@@ -27,6 +27,11 @@ on:
         description: "发布为预发布"
         type: boolean
         default: false
+      channel:
+        description: "通道: auto 按版本号 (带后缀的是测试版); beta 只用于试运行, 把不带后缀的版本号当作测试版构建"
+        type: choice
+        options: [auto, stable, beta]
+        default: auto
 
 permissions:
   contents: read
@@ -50,6 +55,7 @@ jobs:
       sha: ${{ steps.plan.outputs.sha }}
       dry_run: ${{ steps.plan.outputs.dry_run }}
       prerelease: ${{ steps.plan.outputs.prerelease }}
+      channel: ${{ steps.plan.outputs.channel }}
     env:
       # 外部输入一律经环境变量进脚本, 不直接拼进命令
       P_TAG: ${{ github.event.client_payload.tag || inputs.tag }}
@@ -57,6 +63,7 @@ jobs:
       P_DRY_RUN: ${{ github.event_name == 'repository_dispatch' && github.event.client_payload.dry_run || inputs.dry_run }}
       P_PRERELEASE: ${{ github.event_name == 'repository_dispatch' && github.event.client_payload.prerelease || inputs.prerelease }}
       P_NOTES: ${{ github.event.client_payload.notes }}
+      P_CHANNEL: ${{ github.event.client_payload.channel || inputs.channel || 'auto' }}
       GH_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
     steps:
       - name: Resolve what to build
@@ -83,14 +90,21 @@ jobs:
             echo "::error::commit SHA 不合法"; exit 1
           fi
           case "${tag}" in *-*) prerelease=true ;; esac
+          channel="${P_CHANNEL}"
+          case "${channel}" in auto|stable|beta) ;; *) echo "::error::通道只能是 auto / stable / beta"; exit 1 ;; esac
+          # 正式发布的通道只由版本号决定 (带后缀的标签是测试版), 不接受另外指定
+          if [ "${dry_run}" != "true" ] && [ "${channel}" != "auto" ]; then
+            echo "::error::指定通道只用于试运行; 正式发布按标签的版本号后缀定通道"; exit 1
+          fi
           {
+            echo "channel=${channel}"
             echo "tag=${tag}"
             echo "sha=${sha}"
             echo "dry_run=${dry_run}"
             echo "prerelease=${prerelease}"
           } >> "${GITHUB_OUTPUT}"
           printf '%s' "${P_NOTES}" > notes.md
-          echo "tag=${tag:-<试运行>} sha=${sha} dry_run=${dry_run} prerelease=${prerelease}" >> "${GITHUB_STEP_SUMMARY}"
+          echo "tag=${tag:-<试运行>} sha=${sha} dry_run=${dry_run} prerelease=${prerelease} channel=${channel}" >> "${GITHUB_STEP_SUMMARY}"
       - name: Keep the release notes for the publish job
         uses: actions/upload-artifact@v4
         with:
@@ -128,6 +142,10 @@ jobs:
       TAG: ${{ needs.plan.outputs.tag }}
       SHA: ${{ needs.plan.outputs.sha }}
       DRY_RUN: ${{ needs.plan.outputs.dry_run }}
+      WANT_CHANNEL: ${{ needs.plan.outputs.channel }}
+      # 内置的服务器地址 (后台 / 桌面端入口) 按通道各一个仓库变量; 没配就用源码里的缺省值
+      SERVER_URL_STABLE: ${{ vars.CZLTMS_SERVER_URL_STABLE }}
+      SERVER_URL_BETA: ${{ vars.CZLTMS_SERVER_URL_BETA }}
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: "0"
     steps:
@@ -206,11 +224,34 @@ jobs:
         run: |
           set -euo pipefail
           version="$(node -p "require('./src/desktop/package.json').version")"
+          overridden=false
+          case "${WANT_CHANNEL}:${version}" in
+            beta:*-*|stable:*-*|auto:*) ;;
+            beta:*)
+              # 试运行: 把不带后缀的版本号当作测试版构建 (不改源码仓库, 只改这次检出的副本)
+              version="${version}-beta.0"; overridden=true
+              VERSION="${version}" node -e '
+                const fs = require("node:fs")
+                const path = "src/desktop/package.json"
+                const pkg = JSON.parse(fs.readFileSync(path, "utf8"))
+                pkg.version = process.env.VERSION
+                fs.writeFileSync(path, JSON.stringify(pkg, null, 2) + "\n")'
+              ;;
+          esac
+          case "${WANT_CHANNEL}:${version}" in
+            stable:*-*) echo "::error::版本号 ${version} 带后缀, 是测试版, 不能按正式通道构建"; exit 1 ;;
+          esac
+          case "${version}" in *-*) channel=beta ;; *) channel=stable ;; esac
           echo "VERSION=${version}" >> "${GITHUB_ENV}"
-          if [ -n "${TAG}" ] && [ "v${version}" != "${TAG}" ]; then
+          echo "CHANNEL=${channel}" >> "${GITHUB_ENV}"
+          if [ "${overridden}" != "true" ] && [ -n "${TAG}" ] && [ "v${version}" != "${TAG}" ]; then
             echo "::error::标签 ${TAG} 与 desktop/package.json 的版本 ${version} 不一致 (先改版本号再打标签)"
             exit 1
           fi
+          # 内置的服务器地址: 这个通道配了仓库变量就传给构建 (build.rs 读 CZLTMS_SERVER_URL), 没配用源码里的缺省
+          server="${SERVER_URL_STABLE}"; [ "${channel}" = "beta" ] && server="${SERVER_URL_BETA}"
+          if [ -n "${server}" ]; then echo "CZLTMS_SERVER_URL=${server}" >> "${GITHUB_ENV}"; fi
+          echo "version=${version} channel=${channel}" >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Install dependencies
         run: |
@@ -467,3 +508,17 @@ jobs:
               --title "${TAG}" --notes-file notes/notes.md "${flags[@]}"
           fi
           echo "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}" >> "${GITHUB_STEP_SUMMARY}"
+
+      # 测试版 (标签带后缀): 另把更新清单写进本仓库的 channels/beta.json —— 测试版的桌面端只查这一份
+      # (经 CZL Connect 的仓库文件别名 update-manifest-beta), 所以不会被正式版覆盖; 正式版不碰这个文件。
+      # 放在 Release 建好之后: 清单里的下载地址那时才取得到。
+      - name: Point the beta channel at this release
+        if: contains(needs.plan.outputs.tag, '-')
+        run: |
+          set -euo pipefail
+          path="repos/${GITHUB_REPOSITORY}/contents/channels/beta.json"
+          args=(-X PUT "${path}" -f message="beta: ${TAG}" -f content="$(base64 -w0 dist/latest.json)")
+          sha="$(gh api "${path}" --jq .sha 2>/dev/null || true)"
+          if [ -n "${sha}" ]; then args+=(-f sha="${sha}"); fi
+          gh api "${args[@]}" > /dev/null
+          echo "channels/beta.json -> ${TAG}" >> "${GITHUB_STEP_SUMMARY}"
