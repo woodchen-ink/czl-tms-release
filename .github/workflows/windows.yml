@@ -4,9 +4,9 @@
 # 只响应受控触发: 源码仓库转发的 repository_dispatch, 或维护者手动 workflow_dispatch (补发 / 重跑 / 试运行)。
 name: Windows
 
-# 过渡期: 新流程先只开手动触发做验证; 验证通过后在这里加上 repository_dispatch (types: [release]),
-# 同时停用旧的 build.yml, 两者不能同时接转发 (会各发布一遍)。
 on:
+  repository_dispatch:
+    types: [release]
   workflow_dispatch:
     inputs:
       tag:
