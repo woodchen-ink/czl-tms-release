@@ -1,8 +1,9 @@
 # CZL TMS 桌面端: 一个平台的构建与发布 (被 windows.yml / macos.yml 调用)。
 #
-# 两个平台各走各的工作流, 互不等待: 谁先构建好谁先发 —— Release 不存在就创建, 存在就把自己的安装包追加进去,
-# 更新清单 latest.json 取回已有的那份、并进自己的平台再传回去。macOS 排不到机器时只重跑 macOS 那个工作流,
-# 已经发出的 Windows 不受影响。
+# 两个平台各走各的工作流, 互不等待, 先到先公开: 谁先构建好谁先发 —— Release 不存在就创建 (直接公开),
+# 存在就把自己的安装包追加进去; 更新清单 latest.json 取回已有的那份、并进自己的平台再传回去 (后到的不会
+# 覆盖掉先到的平台)。macOS 排不到机器或失败时只重跑 macOS 那个工作流, 已经发出的 Windows 不受影响;
+# 重跑的一方发现 Release 已在, 只补自己的附件与清单条目, 不会建出第二个。
 #
 # 本仓库是公开的发布仓库, 这里的日志、产物都对外可见, 所以:
 #   - 只响应受控触发 (源码仓库转发的 repository_dispatch, 或维护者手动 workflow_dispatch); 不响应 PR 与 push;
@@ -543,6 +544,13 @@ jobs:
             sleep $((attempt * 10))
           done
           echo "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}" >> "${GITHUB_STEP_SUMMARY}"
+          missing="$(node .github/scripts/manifest.mjs --missing dist/latest.json)"
+          if [ -n "${missing}" ]; then
+            echo "::notice::这一版还没有这些平台的更新包: ${missing} (等那个平台的流程发布后补进来)"
+            echo "还缺: ${missing}" >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "各平台都已发布" >> "${GITHUB_STEP_SUMMARY}"
+          fi
 
       # 测试版 (标签带后缀): 另把合并后的清单写进本仓库的 channels/beta.json —— 测试版的桌面端只查这一份
       # (经 CZL Connect 的仓库文件别名 update-manifest-beta), 所以不会被正式版覆盖; 正式版不碰这个文件。

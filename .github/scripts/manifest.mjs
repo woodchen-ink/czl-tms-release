@@ -1,5 +1,6 @@
 // 生成 Tauri 更新插件读的清单 latest.json (作为 Release 附件上传, 经 CZL Connect 的别名 update-manifest 分发)。
 // 用法: node manifest.mjs <产物目录> <标签名> <更新说明文件> <下载标识> [已有的清单文件]
+//       node manifest.mjs --missing <清单文件>    打印清单里还缺的平台 (发布摘要里提示用)
 //
 // 各平台分开构建、分开发布: 每次只知道产物目录里那几个平台。给了"已有的清单"(同一个版本、另一个平台先发出的那份)
 // 就把自己的平台条目并进去 —— 版本号、说明、发布时间沿用先发的那份, 平台条目取并集 (自己这次的覆盖同名的)。
@@ -18,6 +19,20 @@ function targets(version) {
     "darwin-aarch64": [`CZL-TMS_${version}_aarch64.app.tar.gz`, "macos-arm64-update"],
     "darwin-x86_64": [`CZL-TMS_${version}_x64.app.tar.gz`, "macos-x64-update"],
   }
+}
+
+/** 一个完整的版本要有的全部平台 */
+export const EXPECTED_PLATFORMS = Object.keys(targets(""))
+
+/** 清单里还缺哪些平台 (读不出来的清单 = 全缺) */
+export function missingPlatforms(path) {
+  let platforms = {}
+  try {
+    platforms = JSON.parse(readFileSync(path, "utf8")).platforms ?? {}
+  } catch {
+    platforms = {}
+  }
+  return EXPECTED_PLATFORMS.filter((platform) => !platforms[platform]?.url || !platforms[platform]?.signature)
 }
 
 /** 产物目录里带签名的更新包 → 平台条目 */
@@ -61,6 +76,11 @@ export function merge(previous, version, notes, platforms, now = new Date()) {
 }
 
 function main() {
+  // node manifest.mjs --missing <清单文件>: 打印还缺的平台 (空格分隔; 不缺就什么都不打印)
+  if (process.argv[2] === "--missing") {
+    process.stdout.write(missingPlatforms(process.argv[3]).join(" "))
+    return
+  }
   const [dir, tag, notesFile, slug, previousFile] = process.argv.slice(2)
   if (!dir || !tag || !slug) {
     console.error("usage: manifest.mjs <dir> <tag> <notesFile> <slug> [previousManifest]")

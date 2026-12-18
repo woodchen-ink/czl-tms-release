@@ -7,7 +7,7 @@ import { dirname, join } from "node:path"
 import { test } from "node:test"
 import { fileURLToPath } from "node:url"
 
-import { merge, platformsIn, previousFor } from "./manifest.mjs"
+import { EXPECTED_PLATFORMS, merge, missingPlatforms, platformsIn, previousFor } from "./manifest.mjs"
 
 const script = join(dirname(fileURLToPath(import.meta.url)), "manifest.mjs")
 const TAG = "v2026.12.1"
@@ -103,4 +103,26 @@ test("merge keeps the earlier notes and date", () => {
   assert.deepEqual(fresh, { version: "1.0.0", notes: "n", pub_date: now.toISOString(), platforms: { a: 1 } })
   const later = merge(fresh, "1.0.0", "other", { b: 2 }, new Date("2026-12-18T02:00:00.000Z"))
   assert.deepEqual(later, { version: "1.0.0", notes: "n", pub_date: now.toISOString(), platforms: { a: 1, b: 2 } })
+})
+
+test("reports which platforms are still missing from the manifest", () => {
+  assert.deepEqual(EXPECTED_PLATFORMS, ["windows-x86_64", "darwin-aarch64", "darwin-x86_64"])
+  const windows = dist(WINDOWS)
+  run(windows)
+  const path = join(windows, "latest.json")
+  assert.deepEqual(missingPlatforms(path), ["darwin-aarch64", "darwin-x86_64"])
+  assert.equal(execFileSync(process.execPath, [script, "--missing", path], { encoding: "utf8" }), "darwin-aarch64 darwin-x86_64")
+  const macos = dist(MACOS)
+  run(macos, path)
+  const merged = join(macos, "latest.json")
+  assert.deepEqual(missingPlatforms(merged), [])
+  assert.equal(execFileSync(process.execPath, [script, "--missing", merged], { encoding: "utf8" }), "")
+  // 只有一个 macOS 架构出了更新包: 还不算齐
+  const half = dist([MACOS[0]])
+  run(half, path)
+  assert.deepEqual(missingPlatforms(join(half, "latest.json")), ["darwin-x86_64"])
+  // 读不出来的清单按全缺算
+  writeFileSync(path, "<html>")
+  assert.deepEqual(missingPlatforms(path), EXPECTED_PLATFORMS)
+  assert.deepEqual(missingPlatforms(join(windows, "nope.json")), EXPECTED_PLATFORMS)
 })
