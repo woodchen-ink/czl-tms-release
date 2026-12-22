@@ -181,7 +181,7 @@ jobs:
             grep -aoE '(error(\[E[0-9]+\]| TS[0-9]+)?:|-->|FAILED|FAIL |panicked at|failed to)[^`]{0,160}' "${log}" \
               | grep -aE -- '-->|error|FAIL|panicked|failed' | head -n 60 || true
             # 签名 / 公证工具自己的话 (codesign、钥匙串、时间戳、公证): 只有路径与报错, 没有源码, 不然签名失败时无从下手
-            grep -aiE 'codesign|errSec|timestamp|keychain|signature|notariz|Signing |unsealed|resource fork' "${log}" \
+            grep -aiE 'codesign|errSec|timestamp|keychain|signature|notariz|Signing |unsealed|resource fork|not signed|subcomponent|hdiutil' "${log}" \
               | cut -c1-300 | tail -n 40 || true
             return 1
           }
@@ -406,11 +406,13 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=. --remap-path-prefix=${{ runner.temp }}=.
+          # -adhoc_codesign: 让链接器给 x64 的可执行文件也带上临时签名 (arm64 的本来就带)。安装包里除主程序外还有
+          # 随包的小程序 (本机 MCP 程序), 它完全没有签名时给主程序签名会失败; 带了临时签名后打包工具照常用正式证书重签
+          RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=. --remap-path-prefix=${{ runner.temp }}=. -C link-arg=-Wl,-adhoc_codesign
         run: |
           set -euo pipefail
           source "${RUNNER_TEMP}/quiet.sh"
-          args=(build --target x86_64-apple-darwin)
+          args=(build --verbose --target x86_64-apple-darwin)
           if [ -n "${TAURI_EXTRA_CONFIG:-}" ]; then args+=(--config "${TAURI_EXTRA_CONFIG}"); fi
           # 测试版另有一份配置 (测试版的图标等) 时叠加上去; 源码里没有这个文件就与正式版用同一套
           if [ "${CHANNEL}" = "beta" ] && [ -f src-tauri/tauri.beta.conf.json ]; then
