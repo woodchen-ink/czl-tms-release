@@ -180,6 +180,9 @@ jobs:
             echo "::error::${label} failed"
             grep -aoE '(error(\[E[0-9]+\]| TS[0-9]+)?:|-->|FAILED|FAIL |panicked at|failed to)[^`]{0,160}' "${log}" \
               | grep -aE -- '-->|error|FAIL|panicked|failed' | head -n 60 || true
+            # 签名 / 公证工具自己的话 (codesign、钥匙串、时间戳、公证): 只有路径与报错, 没有源码, 不然签名失败时无从下手
+            grep -aiE 'codesign|errSec|timestamp|keychain|signature|notariz|Signing |unsealed|resource fork' "${log}" \
+              | cut -c1-300 | tail -n 40 || true
             return 1
           }
           SH
